@@ -2,6 +2,7 @@
   !define MUI_BGCOLOR "0B0B0D"
   !define MUI_TEXTCOLOR "F5F5F7"
   !define MUI_CUSTOMFUNCTION_GUIINIT StyleTomizeWindow
+  !define /ifndef WS_CAPTION 0x00C00000
   Var tomizeTitleFont
   Var tomizeBodyFont
   Var tomizeProgressLogo
@@ -180,8 +181,15 @@
       CreateFont $tomizeTitleFont "Segoe UI" 21 650
       CreateFont $tomizeBodyFont "Segoe UI" 10 400
 
-      ; Request a dark title bar on Windows versions that support it.
-      System::Call 'dwmapi::DwmSetWindowAttribute(p$HWNDPARENT,i20,*i1,i4)'
+      ; Remove the caption while keeping the dimensions of the installer content.
+      System::Call 'user32::GetClientRect(p$HWNDPARENT,@r0)'
+      System::Call '*$0(i,i,i.r3,i.r4)'
+      System::Call 'user32::GetWindowLong(p$HWNDPARENT,i${GWL_STYLE})i.r0'
+      IntOp $1 ${WS_CAPTION} ~
+      IntOp $0 $0 & $1
+      System::Call 'user32::SetWindowLong(p$HWNDPARENT,i${GWL_STYLE},ir0)'
+      ; SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+      System::Call 'user32::SetWindowPos(p$HWNDPARENT,p0,i0,i0,ir3,ir4,i0x36)'
       ; MUI's header separator (unlike the footer lines) has no named variable.
       GetDlgItem $0 $HWNDPARENT 1036
       ShowWindow $0 ${SW_HIDE}
