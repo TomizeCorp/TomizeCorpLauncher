@@ -171,10 +171,25 @@
       SetCtlColors $mui.InstFilesPage "" "${MUI_BGCOLOR}"
       !insertmacro MoveTomizeControl $mui.InstFilesPage 0 138 332 54
       ShowWindow $mui.InstFilesPage.Text ${SW_HIDE}
-      !insertmacro MoveTomizeControl $mui.InstFilesPage.ProgressBar 56 5 220 7
+      !insertmacro MoveTomizeControl $mui.InstFilesPage.ProgressBar 56 5 220 8
       System::Call 'uxtheme::SetWindowTheme(p$mui.InstFilesPage.ProgressBar,w " ",w " ")'
-      SendMessage $mui.InstFilesPage.ProgressBar ${PBM_SETBKCOLOR} 0 0x292522
+      SendMessage $mui.InstFilesPage.ProgressBar ${PBM_SETBKCOLOR} 0 0x413730
       SendMessage $mui.InstFilesPage.ProgressBar ${PBM_SETBARCOLOR} 0 0xFFC06A
+
+      ; Crop the classic progress control's inset frame.
+      System::Call 'user32::GetWindowRect(p$mui.InstFilesPage.ProgressBar,@r0)'
+      System::Call '*$0(i.r1,i.r2,i.r3,i.r4)'
+      IntOp $3 $3 - $1
+      IntOp $4 $4 - $2
+      IntOp $3 $3 - 2
+      IntOp $4 $4 - 2
+      System::Call 'gdi32::CreateRectRgn(i2,i2,ir3,ir4)p.r0'
+      ${If} $0 != 0
+        System::Call 'user32::SetWindowRgn(p$mui.InstFilesPage.ProgressBar,pr0,i1)i.r1'
+        ${If} $1 == 0
+          System::Call 'gdi32::DeleteObject(pr0)'
+        ${EndIf}
+      ${EndIf}
     FunctionEnd
 
     Function StyleTomizeWindow
