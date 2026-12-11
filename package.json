@@ -1,7 +1,7 @@
 {
   "name": "epsilon-launcher",
-  "version": "1.10.60",
-  "description": "Launcher Minecraft dédié au serveur EPSILON",
+  "version": "1.10.61",
+  "description": "Launcher Minecraft pour les serveurs TomizeCorp",
   "main": "src/main.js",
   "type": "commonjs",
   "scripts": {
@@ -53,15 +53,18 @@
       "artifactName": "TomizeCorpLauncher-${version}-mac-universal.${ext}"
     },
     "nsis": {
-      "oneClick": true,
+      "oneClick": false,
       "perMachine": false,
+      "installerLanguages": ["fr_FR"],
       "runAfterFinish": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "TomizeCorpLauncher",
       "installerIcon": "build/icon.ico",
+      "installerHeader": "build/installerLogo.bmp",
+      "installerSidebar": "build/installerLogo.bmp",
+      "uninstallerSidebar": "build/installerSidebar.bmp",
       "uninstallerIcon": "build/icon.ico",
-      "installerHeaderIcon": "build/icon.ico",
       "deleteAppDataOnUninstall": false
     }
   },
