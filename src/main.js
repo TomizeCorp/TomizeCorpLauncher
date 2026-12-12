@@ -19,6 +19,7 @@ let tray = null;
 let discordClient = null;
 let discordActivity = null;
 let discordRetryTimer = null;
+let discordCleanup = Promise.resolve();
 let gameState = 'idle';
 let manualSync = null;
 let autoUpdaterRef = null;
@@ -179,7 +180,7 @@ async function connectDiscordActivity(activity) {
 
   DiscordRPC.register(clientId);
   const client = new DiscordRPC.Client({ transport: 'ipc' });
-  const connection = { client, pid: activity.pid, ready: false };
+  const connection = { client, ready: false };
   discordClient = connection;
   const reconnect = () => {
     if (discordClient !== connection) return;
@@ -199,19 +200,24 @@ async function connectDiscordActivity(activity) {
     connection.ready = true;
     const presence = {
       details: epsilon ? 'Survie EPSILON' : 'TomizeCorp',
-      state: epsilon ? 'Minecraft en cours' : 'Dans le launcher',
-      startTimestamp: activity.startedAt,
+      state: epsilon ? 'En jeu' : 'Dans le launcher',
+      timestamps: { start: activity.startedAt },
+      type: 0,
       instance: false
     };
+    if (epsilon) presence.name = 'Epsilon';
+    const publish = activity => client.request('SET_ACTIVITY', { pid: process.pid, activity });
     try {
-      await client.setActivity({
+      await publish({
         ...presence,
-        largeImageKey: epsilon ? discord.epsilonLargeImageKey : discord.tomizeCorpLargeImageKey,
-        largeImageText: epsilon ? 'EPSILON' : 'TomizeCorp'
-      }, activity.pid);
+        assets: {
+          large_image: epsilon ? discord.epsilonLargeImageKey : discord.tomizeCorpLargeImageKey,
+          large_text: epsilon ? 'Epsilon' : 'TomizeCorp'
+        }
+      });
     } catch (error) {
       if (discordClient === connection && isCurrentDiscordActivity(activity)) {
-        await client.setActivity(presence, activity.pid);
+        await publish(presence);
       }
     }
   } catch (error) {
@@ -219,33 +225,36 @@ async function connectDiscordActivity(activity) {
   }
 }
 
+async function closeDiscordConnection({ client, ready }) {
+  if (ready) {
+    let timeout;
+    try {
+      await Promise.race([
+        client.clearActivity(process.pid),
+        new Promise(resolve => { timeout = setTimeout(resolve, 750); })
+      ]);
+    } catch (_) {
+      // Discord may close its IPC connection before acknowledging the clear.
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  client.destroy().catch(() => {});
+}
+
 async function replaceDiscordActivity(activity) {
   discordActivity = activity;
   clearTimeout(discordRetryTimer);
   const previous = discordClient;
   discordClient = null;
-  if (previous) {
-    const { client, pid, ready } = previous;
-    if (ready) {
-      let timeout;
-      try {
-        await Promise.race([
-          client.clearActivity(pid),
-          new Promise(resolve => { timeout = setTimeout(resolve, 750); })
-        ]);
-      } catch (_) {
-        // Discord may close its IPC connection before acknowledging the clear.
-      } finally {
-        clearTimeout(timeout);
-      }
-    }
-    client.destroy().catch(() => {});
-  }
+  // Both Discord modes use the launcher's PID, so retire the old presence before sending a new one.
+  if (previous) discordCleanup = discordCleanup.then(() => closeDiscordConnection(previous));
+  await discordCleanup;
   if (activity && isCurrentDiscordActivity(activity)) await connectDiscordActivity(activity);
 }
 
-function setDiscordMode(mode, pid = process.pid) {
-  return replaceDiscordActivity({ mode, pid, startedAt: new Date() });
+function setDiscordMode(mode) {
+  return replaceDiscordActivity({ mode, startedAt: Date.now() });
 }
 function configureAutoUpdater() {
   if(!app.isPackaged){updateState={state:'disabled'};return;}
@@ -798,7 +807,7 @@ async function trackMinecraftProcess(child, win, instancePath, version) {
   }
   started = true;
   setGameState(win, 'running');
-  setDiscordMode('epsilon', child.pid).catch(() => {});
+  setDiscordMode('epsilon').catch(() => {});
   child.unref();
   if (!win.isDestroyed()) win.webContents.send('sync-progress', { percent: 100, message: 'Minecraft lancé sur EPSILON' });
   hideTimer = setTimeout(() => { if (!win.isDestroyed()) win.hide(); }, 1200);

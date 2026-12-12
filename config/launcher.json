@@ -8,8 +8,8 @@
   "discord": {
     "tomizeCorpApplicationId": "1528486845598666752",
     "epsilonApplicationId": "1528488560813015210",
-    "tomizeCorpLargeImageKey": "tomizecorp",
-    "epsilonLargeImageKey": "epsilon"
+    "tomizeCorpLargeImageKey": "tomizecorplauncher",
+    "epsilonLargeImageKey": "epsilonlauncher"
   },
   "manifestUrl": "../server-files/manifest.json",
   "news": "Bienvenue sur EPSILON ! L'instance sera vérifiée avant chaque lancement."
