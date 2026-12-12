@@ -1,6 +1,6 @@
 {
   "name": "epsilon-launcher",
-  "version": "1.10.63",
+  "version": "1.10.64",
   "description": "Launcher Minecraft pour les serveurs TomizeCorp",
   "main": "src/main.js",
   "type": "commonjs",
