@@ -36,7 +36,7 @@ function hardwareProfile() {
   return{lowEnd,veryLowEnd:totalMemory<=4608,minMemory:lowEnd?512:1024,maxMemory,workers:lowEnd?4:Math.min(10,Math.max(6,Math.floor(cpuCount/2)))};
 }
 
-const downloadAgent = new https.Agent({ keepAlive: true, maxSockets: 12, maxFreeSockets: 6, timeout: 30000 });
+const downloadAgent = new https.Agent({ keepAlive: true, maxSockets: 24, maxFreeSockets: 16, timeout: 30000 });
 
 async function prepareLowEndOptions(instancePath,resources) {
   if(!resources.veryLowEnd)return;
@@ -338,7 +338,7 @@ async function retryInstallation(task, label, onRetry) {
   }
 }
 
-async function runFileJobs(items, perform) {
+async function runFileJobs(items, perform, concurrency = hardwareProfile().workers) {
   let index = 0;
   let failure;
   async function worker() {
@@ -350,7 +350,7 @@ async function runFileJobs(items, perform) {
       }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(hardwareProfile().workers, items.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
   if (failure) throw failure;
 }
 
@@ -548,7 +548,7 @@ async function findJava(dir) {
   return null;
 }
 
-async function ensureJava(settings, win) {
+async function ensureJava(settings, report) {
   try {
     await checkJava(settings.javaPath);
     return settings.javaPath;
@@ -574,11 +574,17 @@ async function ensureJava(settings, win) {
     const archive = path.join(directory, platform === 'mac' ? 'java.tar.gz' : 'java.zip');
     let complete = false;
     try {
-      installationProgress(win, 5, 'Téléchargement de Java 21…');
-      await download(url, archive, { onProgress: ratio => {
-        installationProgress(win, Math.round(5 + ratio * 18), `Téléchargement de Java 21 — ${Math.round(ratio * 100)} %`);
-      } });
-      installationProgress(win, 24, 'Préparation du moteur Java…');
+      report(5, 'Téléchargement de Java 21…');
+      let downloaded = 0;
+      await download(url, archive, {
+        onProgress: ratio => {
+          const percent = Math.floor(ratio * 100);
+          if (percent <= downloaded) return;
+          downloaded = percent;
+          report(Math.round(5 + ratio * 18), `Téléchargement de Java 21 — ${percent} %`);
+        }
+      });
+      report(24, 'Préparation du moteur Java…');
       if (platform === 'mac') await require('tar').x({ file: archive, cwd: directory });
       else await extractZip(archive, { dir: directory });
       const executable = await findJava(directory);
@@ -594,11 +600,11 @@ async function ensureJava(settings, win) {
       }
     }
   }, 'Installation de Java 21', attempt => {
-    installationProgress(win, 5, `Reprise de l’installation de Java (${attempt}/3)…`);
+    report(5, `Reprise de l’installation de Java (${attempt}/3)…`);
   });
 }
 
-async function prepareMinecraftFiles(instancePath, minecraftVersion, win) {
+async function prepareMinecraftFiles(instancePath, minecraftVersion, reportProgress) {
   const { getVersionList, installVersion, installFabric, installResolvedLibraries } = await import('@xmcl/installer');
   const { Version, MinecraftFolder, diagnose } = await import('@xmcl/core');
   const folder = MinecraftFolder.from(instancePath);
@@ -615,13 +621,13 @@ async function prepareMinecraftFiles(instancePath, minecraftVersion, win) {
       return profile?.id === id && valid(profile);
     }
     if (await isReady()) return;
-    installationProgress(win, percent, `Préparation de ${name}…`);
+    reportProgress(percent, `Préparation de ${name}…`);
     await retryInstallation(async () => {
       await fs.rm(file, { force: true });
       await installProfile();
       if (!await isReady()) throw new Error('Profil Minecraft incomplet.');
     }, `Préparation de ${name}`, attempt => {
-      installationProgress(win, percent, `Reprise de la préparation de ${name} (${attempt}/3)…`);
+      reportProgress(percent, `Reprise de la préparation de ${name} (${attempt}/3)…`);
     });
   }
 
@@ -656,24 +662,26 @@ async function prepareMinecraftFiles(instancePath, minecraftVersion, win) {
       throw error;
     });
     if (current === item.hash) return;
-    installationProgress(win, 61, 'Téléchargement des fichiers de configuration Minecraft…');
+    reportProgress(61, 'Téléchargement des fichiers de configuration Minecraft…');
     await installVerifiedFile(item, attempt => {
-      installationProgress(win, 61, `Reprise des fichiers de configuration (${attempt}/3)…`);
+      reportProgress(61, `Reprise des fichiers de configuration (${attempt}/3)…`);
     });
   });
 
-  installationProgress(win, 66, 'Vérification des fichiers Minecraft…');
+  reportProgress(66, 'Vérification des fichiers Minecraft…');
   const report = await diagnose(fabricVersion, instancePath);
   const issues = [...new Map(report.issues.map(issue => [issue.file, issue])).values()];
   if (!issues.length) return version;
 
   let completed = 0;
   const percent = () => 68 + Math.round(27 * completed / issues.length);
-  const progress = () => installationProgress(win, percent(), `Installation des fichiers Minecraft ${completed}/${issues.length}`);
+  const progress = () => reportProgress(percent(), `Installation des fichiers Minecraft ${completed}/${issues.length}`);
+  const { lowEnd, workers } = hardwareProfile();
+  const downloadConcurrency = lowEnd ? 8 : Math.min(24, workers * 3);
   progress();
 
   await runFileJobs(issues, async issue => {
-    const onRetry = attempt => installationProgress(win, percent(), `Reprise de ${path.basename(issue.file)} (${attempt}/3)…`);
+    const onRetry = attempt => reportProgress(percent(), `Reprise de ${path.basename(issue.file)} (${attempt}/3)…`);
     if (issue.role === 'library' && issue.library && !issue.library.download.sha1) {
       await retryInstallation(() => installResolvedLibraries([issue.library], instancePath), `Installation de ${path.basename(issue.file)}`, onRetry);
     } else {
@@ -690,9 +698,38 @@ async function prepareMinecraftFiles(instancePath, minecraftVersion, win) {
     }
     completed++;
     if (completed % 25 === 0 || completed === issues.length) progress();
-  });
+  }, downloadConcurrency);
 
   return version;
+}
+
+async function prepareGameInstallation(settings, username, win) {
+  await synchronize(win, settings, { end: 18 });
+
+  // Sum the independent phases so a retry cannot move the overall bar backwards.
+  let javaProgress = 0;
+  let minecraftProgress = 0;
+  async function prepareJava() {
+    const javaPath = await ensureJava(settings, (percent, message) => {
+      javaProgress = Math.max(javaProgress, percent);
+      installationProgress(win, 18 + javaProgress + minecraftProgress, message);
+    });
+    await saveSettings({ ...settings, username, javaPath });
+    javaProgress = 24;
+    installationProgress(win, 42 + minecraftProgress, 'Java 21 prêt');
+    return javaPath;
+  }
+
+  const [java, minecraft] = await Promise.allSettled([
+    prepareJava(),
+    prepareMinecraftFiles(settings.instancePath, settings.minecraftVersion, (percent, message) => {
+      minecraftProgress = Math.max(minecraftProgress, percent - 42);
+      installationProgress(win, 18 + javaProgress + minecraftProgress, message);
+    })
+  ]);
+  if (java.status === 'rejected') throw java.reason;
+  if (minecraft.status === 'rejected') throw minecraft.reason;
+  return { javaPath: java.value, version: minecraft.value };
 }
 
 async function installAndLaunch(win, profile) {
@@ -706,10 +743,7 @@ async function installAndLaunch(win, profile) {
   const microsoft = settings.authMode === 'microsoft' && activeSession;
   const username = String(microsoft ? activeSession.name : (profile?.username || settings.username || '')).trim();
   if (!/^[A-Za-z0-9_]{3,16}$/.test(username)) throw new Error('Le pseudo doit contenir 3 à 16 lettres, chiffres ou _.');
-  const javaPath=await ensureJava(settings,win);
-  await saveSettings({ ...settings, username, javaPath });
-  await synchronize(win, settings, { start: 25, end: 42 });
-  const version = await prepareMinecraftFiles(settings.instancePath, settings.minecraftVersion, win);
+  const { javaPath, version } = await prepareGameInstallation(settings, username, win);
   const { launch } = await import('@xmcl/core');
   installationProgress(win, 96, 'Démarrage de Minecraft…');
   const account=microsoft?null:(await localAccounts())[username.toLowerCase()];

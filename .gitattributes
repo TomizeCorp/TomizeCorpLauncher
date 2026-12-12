@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Preserve the bytes of text assets listed in the launcher manifest across platforms.
+server-files/** text=auto eol=lf
