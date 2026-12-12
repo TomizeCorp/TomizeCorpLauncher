@@ -20,6 +20,7 @@ let discordClient = null;
 let discordActivity = null;
 let discordRetryTimer = null;
 let gameState = 'idle';
+let manualSync = null;
 let autoUpdaterRef = null;
 let updateAvailable = false;
 let updateState = { state: 'checking', message: 'Recherche des mises à jour…', percent: 0 };
@@ -35,7 +36,7 @@ function hardwareProfile() {
   return{lowEnd,veryLowEnd:totalMemory<=4608,minMemory:lowEnd?512:1024,maxMemory,workers:lowEnd?4:Math.min(10,Math.max(6,Math.floor(cpuCount/2)))};
 }
 
-const downloadAgent=new https.Agent({keepAlive:true,maxSockets:8,maxFreeSockets:4,timeout:30000});
+const downloadAgent = new https.Agent({ keepAlive: true, maxSockets: 12, maxFreeSockets: 6, timeout: 30000 });
 
 async function prepareLowEndOptions(instancePath,resources) {
   if(!resources.veryLowEnd)return;
@@ -124,42 +125,6 @@ function watchMusicPreference(instancePath) {
 }
 
 async function readJson(file) { return JSON.parse(await fs.readFile(file, 'utf8')); }
-async function validJsonFile(file) { try { const content=await fs.readFile(file,'utf8');if(!content.trim())return false;JSON.parse(content);return true;} catch (_) { return false; } }
-async function runWithProgress(win, task, { start, end, message }) {
-  const startedAt=Date.now();let percent=start;
-  const update=()=>win.webContents.send('sync-progress',{percent,message:`${message} (${Math.max(1,Math.round((Date.now()-startedAt)/1000))} s)`});
-  update();
-  const timer=setInterval(()=>{percent=Math.min(end,percent+1);update();},5000);
-  try{return await task();}finally{clearInterval(timer);}
-}
-async function repairMinecraftFiles(version,win) {
-  const { diagnose }=await import('@xmcl/core');
-  let report=await diagnose(version.id,version.minecraftDirectory);
-  const repairable=report.issues.map(issue=>{
-    if(issue.role==='asset'){const hash=issue.expectedChecksum||issue.asset?.hash;return hash?{file:issue.file,hash,url:`https://resources.download.minecraft.net/${hash.slice(0,2)}/${hash}`}:null;}
-    if(issue.role==='library'){const item=issue.library?.download;return item?.url&&item?.sha1?{file:issue.file,hash:item.sha1,url:item.url}:null;}
-    return null;
-  }).filter(Boolean);
-  let cursor=0,completed=0;
-  async function worker(){
-    while(cursor<repairable.length){
-      const item=repairable[cursor++],temporary=`${item.file}.epsilon-repair`;
-      for(let attempt=1;attempt<=4;attempt++){
-        try{
-          const response=await fetch(item.url,{signal:AbortSignal.timeout(60000)});
-          if(!response.ok)throw new Error(`HTTP ${response.status}`);
-          const data=Buffer.from(await response.arrayBuffer()),actual=crypto.createHash('sha1').update(data).digest('hex');
-          if(actual!==item.hash)throw new Error('Empreinte SHA-1 incorrecte');
-          await fs.mkdir(path.dirname(item.file),{recursive:true});await fs.writeFile(temporary,data);await fs.rename(temporary,item.file);break;
-        }catch(error){await fs.unlink(temporary).catch(()=>{});if(attempt===4)throw error;await new Promise(resolve=>setTimeout(resolve,attempt*500));}
-      }
-      completed++;if(completed%25===0||completed===repairable.length)win.webContents.send('sync-progress',{percent:Math.min(94,72+Math.round(completed/Math.max(1,repairable.length)*22)),message:`Réparation Minecraft ${completed}/${repairable.length}`});
-    }
-  }
-  if(repairable.length)await Promise.all(Array.from({length:hardwareProfile().workers},worker));
-  report=await diagnose(version.id,version.minecraftDirectory);
-  return report;
-}
 const scrypt = (password, salt) => new Promise((resolve, reject) => crypto.scrypt(password, salt, 64, (error, key) => error ? reject(error) : resolve(key.toString('hex'))));
 async function localAccounts() { try { return await readJson(path.join(app.getPath('userData'),'accounts.json')); } catch (_) { return {}; } }
 async function saveLocalAccounts(accounts) { await fs.mkdir(app.getPath('userData'),{recursive:true});await fs.writeFile(path.join(app.getPath('userData'),'accounts.json'),JSON.stringify(accounts,null,2)); }
@@ -335,13 +300,16 @@ async function officialSkinPreview(profileId,username) {
     return /^https:\/\/textures\.minecraft\.net\//i.test(secureTexture)?await imageDataUrl(secureTexture):'';
   } catch (_) { return ''; }
 }
-function sha256(file) {
+function fileHash(file, algorithm) {
   return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
+    const hash = crypto.createHash(algorithm);
     const input = fsSync.createReadStream(file);
-    input.on('error', reject); input.on('data', d => hash.update(d)); input.on('end', () => resolve(hash.digest('hex')));
+    input.on('error', reject);
+    input.on('data', chunk => hash.update(chunk));
+    input.on('end', () => resolve(hash.digest('hex')));
   });
 }
+
 function safeTarget(root, relative) {
   const normalized = relative.replace(/\\/g, '/');
   if (!normalized || normalized.startsWith('/') || normalized.includes('../')) throw new Error(`Chemin refusé : ${relative}`);
@@ -349,63 +317,197 @@ function safeTarget(root, relative) {
   if (!target.startsWith(path.resolve(root) + path.sep)) throw new Error(`Chemin hors instance : ${relative}`);
   return target;
 }
-function download(url, destination, onProgress) {
+
+function installationProgress(win, percent, message) {
+  if (!win.isDestroyed()) win.webContents.send('sync-progress', { percent, message });
+}
+
+async function retryInstallation(task, label, onRetry) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await task();
+    } catch (error) {
+      const permanentHttpError = error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status);
+      const permanentFileError = ['ENOSPC', 'EACCES', 'EROFS', 'EISDIR', 'ENOENT'].includes(error.code);
+      if (attempt === 3 || permanentHttpError || permanentFileError) {
+        throw new Error(`${label} : ${error.message}`, { cause: error });
+      }
+      onRetry?.(attempt + 1);
+      await new Promise(resolve => setTimeout(resolve, attempt * 500));
+    }
+  }
+}
+
+async function runFileJobs(items, perform) {
+  let index = 0;
+  let failure;
+  async function worker() {
+    while (!failure && index < items.length) {
+      try {
+        await perform(items[index++]);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(hardwareProfile().workers, items.length) }, worker));
+  if (failure) throw failure;
+}
+
+function download(url, destination, { onProgress, digest } = {}, redirects = 5) {
   return new Promise((resolve, reject) => {
-    const request = https.get(url,{agent:downloadAgent},response => {
-      if ([301,302,307,308].includes(response.statusCode)) return resolve(download(new URL(response.headers.location, url).href, destination, onProgress));
-      if (response.statusCode !== 200) return reject(new Error(`Téléchargement impossible (${response.statusCode})`));
-      const total = Number(response.headers['content-length'] || 0); let received = 0;
-      response.on('data', chunk => { received += chunk.length; if (onProgress && total) onProgress(received / total); });
+    const request = https.get(url, { agent: downloadAgent }, response => {
+      const status = response.statusCode;
+      if ([301, 302, 303, 307, 308].includes(status)) {
+        response.destroy();
+        if (!response.headers.location || redirects === 0) {
+          reject(new Error('Redirection de téléchargement invalide.'));
+          return;
+        }
+        try {
+          const next = new URL(response.headers.location, url);
+          resolve(download(next, destination, { onProgress, digest }, redirects - 1));
+        } catch (error) {
+          reject(error);
+        }
+        return;
+      }
+      if (status !== 200) {
+        response.destroy();
+        reject(Object.assign(new Error(`HTTP ${status}`), { status }));
+        return;
+      }
+      const total = Number(response.headers['content-length'] || 0);
+      if (digest || (onProgress && total > 0)) {
+        let received = 0;
+        response.on('data', chunk => {
+          digest?.update(chunk);
+          received += chunk.length;
+          if (total > 0) onProgress?.(received / total);
+        });
+      }
       pipeline(response, fsSync.createWriteStream(destination)).then(resolve, reject);
     });
-    request.setTimeout(30000, () => request.destroy(new Error('Délai de téléchargement dépassé')));
+    request.setTimeout(30000, () => request.destroy(new Error('Délai de téléchargement dépassé.')));
     request.on('error', reject);
   });
 }
-async function obtainManifest(settings) {
-  if (/^https:\/\//i.test(settings.manifestUrl)) {
-    const temp = path.join(app.getPath('temp'), `epsilon-manifest-${Date.now()}.json`);
-    await download(settings.manifestUrl, temp);
-    const result = await readJson(temp); await fs.unlink(temp).catch(() => {}); return result;
+
+async function installVerifiedFile({ source, target, hash, algorithm }, onRetry) {
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  const temporary = `${target}.${crypto.randomUUID()}.download`;
+  const label = `Installation de ${path.basename(target)}`;
+  try {
+    await retryInstallation(async () => {
+      let actual;
+      if (/^https:\/\//i.test(source)) {
+        const digest = crypto.createHash(algorithm);
+        await download(source, temporary, { digest });
+        actual = digest.digest('hex');
+      } else {
+        await fs.copyFile(source, temporary);
+        actual = await fileHash(temporary, algorithm);
+      }
+      if (actual !== hash.toLowerCase()) {
+        throw new Error(`Empreinte ${algorithm.toUpperCase()} incorrecte.`);
+      }
+    }, label, onRetry);
+    await retryInstallation(() => fs.rename(temporary, target), label, onRetry);
+  } finally {
+    await fs.unlink(temporary).catch(() => {});
   }
-  return readJson(path.resolve(path.dirname(configPath), settings.manifestUrl));
 }
-async function synchronize(win) {
-  const settings = await loadSettings();
+
+async function obtainManifest(settings, onRetry) {
+  if (!/^https:\/\//i.test(settings.manifestUrl)) {
+    return readJson(path.resolve(path.dirname(configPath), settings.manifestUrl));
+  }
+  return retryInstallation(async () => {
+    const temporary = path.join(app.getPath('temp'), `epsilon-manifest-${crypto.randomUUID()}.json`);
+    try {
+      await download(settings.manifestUrl, temporary);
+      const manifest = await readJson(temporary);
+      if (!Array.isArray(manifest?.files)) throw new Error('Liste de fichiers absente.');
+      return manifest;
+    } finally {
+      await fs.unlink(temporary).catch(() => {});
+    }
+  }, 'Lecture du manifeste', onRetry);
+}
+
+const isShaderPack = file => file.replace(/\\/g, '/').toLowerCase().startsWith('shaderpacks/');
+
+async function synchronize(win, settings, { start = 0, end = 100 } = {}) {
   const root = path.resolve(settings.instancePath);
   await fs.mkdir(root, { recursive: true });
-  win.webContents.send('sync-progress', { phase: 'scan', percent: 4, message: 'Lecture du manifeste…' });
-  const manifest = await obtainManifest(settings);
-  if (!Array.isArray(manifest.files)) throw new Error('Le manifeste ne contient pas de liste de fichiers.');
-  // Les shaderpacks appartiennent au joueur : la verification ne doit ni les modifier ni les supprimer.
-  const managedFiles = manifest.files.filter(entry => !String(entry.path || '').replace(/\\/g, '/').toLowerCase().startsWith('shaderpacks/'));
-  const previousPath = path.join(root, '.epsilon-managed.json');
-  let previous = [];
-  try { previous = (await readJson(previousPath)).files || []; } catch (_) {}
-  const wanted = new Set(managedFiles.map(f => f.path));
-  for (const old of previous) {
-    if (!String(old).replace(/\\/g, '/').toLowerCase().startsWith('shaderpacks/') && !wanted.has(old)) await fs.unlink(safeTarget(root, old)).catch(() => {});
-  }
-  let changed = 0;
-  for (let i = 0; i < managedFiles.length; i++) {
-    const entry = managedFiles[i];
-    if (!/^[a-f0-9]{64}$/i.test(entry.sha256)) throw new Error(`Empreinte invalide : ${entry.path}`);
-    const target = safeTarget(root, entry.path);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    let current = ''; try { current = await sha256(target); } catch (_) {}
-    if (current.toLowerCase() !== entry.sha256.toLowerCase()) {
-      const temporary = `${target}.download`;
-      const source = /^https:\/\//i.test(entry.url) ? entry.url : path.resolve(path.dirname(configPath), entry.url);
-      if (/^https:\/\//i.test(source)) await download(source, temporary); else await fs.copyFile(source, temporary);
-      if ((await sha256(temporary)).toLowerCase() !== entry.sha256.toLowerCase()) { await fs.unlink(temporary).catch(() => {}); throw new Error(`Fichier corrompu : ${entry.path}`); }
-      await fs.rename(temporary, target); changed++;
+  installationProgress(win, start, 'Lecture du manifeste EPSILON…');
+  const manifest = await obtainManifest(settings, attempt => {
+    installationProgress(win, start, `Nouvelle lecture du manifeste (${attempt}/3)…`);
+  });
+  if (!Array.isArray(manifest?.files)) throw new Error('Le manifeste ne contient pas de liste de fichiers.');
+
+  const managed = new Map();
+  for (const entry of manifest.files) {
+    if (typeof entry?.path !== 'string') throw new Error('Chemin manquant dans le manifeste.');
+    if (isShaderPack(entry.path)) continue;
+    if (!/^[a-f0-9]{64}$/i.test(entry.sha256) || typeof entry.url !== 'string' || !entry.url) {
+      throw new Error(`Entrée invalide dans le manifeste : ${entry.path}`);
     }
-    win.webContents.send('sync-progress', { phase: 'files', percent: Math.round(8 + ((i + 1) / Math.max(1, managedFiles.length)) * 88), message: `Vérification ${i + 1}/${managedFiles.length}` });
+    const target = safeTarget(root, entry.path);
+    const key = process.platform === 'win32' ? target.toLowerCase() : target;
+    if (managed.has(key)) throw new Error(`Fichier en double dans le manifeste : ${entry.path}`);
+    const source = /^https:\/\//i.test(entry.url) ? entry.url : path.resolve(path.dirname(configPath), entry.url);
+    managed.set(key, { name: entry.path, target, source, hash: entry.sha256.toLowerCase(), algorithm: 'sha256' });
   }
-  await fs.writeFile(previousPath, JSON.stringify({ version: manifest.version, files: [...wanted] }, null, 2));
-  win.webContents.send('sync-progress', { phase: 'done', percent: 100, message: changed ? `${changed} fichier(s) mis à jour` : 'Instance déjà à jour' });
-  return { changed, total: managedFiles.length };
+
+  const previousPath = path.join(root, '.epsilon-managed.json');
+  const previous = await readJson(previousPath).catch(() => ({}));
+  const files = [...managed.values()];
+  const fingerprints = Object.create(null);
+  let changed = 0;
+  let completed = 0;
+  const percent = () => Math.round(start + (end - start) * completed / Math.max(1, files.length));
+
+  await runFileJobs(files, async item => {
+    let stat = await fs.stat(item.target).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    const cached = previous?.fingerprints?.[item.name];
+    const verified = stat?.isFile() && cached?.hash === item.hash && cached.size === stat.size
+      && cached.mtime === stat.mtimeMs && cached.ctime === stat.ctimeMs;
+    if (!verified && (!stat?.isFile() || await fileHash(item.target, item.algorithm) !== item.hash)) {
+      await installVerifiedFile(item, attempt => {
+        installationProgress(win, percent(), `Reprise de ${item.name} (${attempt}/3)…`);
+      });
+      stat = await fs.stat(item.target);
+      changed++;
+    }
+    fingerprints[item.name] = { hash: item.hash, size: stat.size, mtime: stat.mtimeMs, ctime: stat.ctimeMs };
+    completed++;
+    if (completed % 25 === 0) installationProgress(win, percent(), `Fichiers EPSILON ${completed}/${files.length}`);
+  });
+
+  // Remove obsolete managed files after the replacements have been verified.
+  for (const name of Array.isArray(previous?.files) ? previous.files : []) {
+    if (typeof name !== 'string' || isShaderPack(name)) continue;
+    const target = safeTarget(root, name);
+    const key = process.platform === 'win32' ? target.toLowerCase() : target;
+    if (!managed.has(key)) await retryInstallation(() => fs.rm(target, { force: true }), `Suppression de ${name}`);
+  }
+
+  const temporary = `${previousPath}.tmp`;
+  const manifestState = { version: manifest.version, files: files.map(item => item.name), fingerprints };
+  try {
+    await fs.writeFile(temporary, JSON.stringify(manifestState));
+    await retryInstallation(() => fs.rename(temporary, previousPath), 'Enregistrement du manifeste');
+  } finally {
+    await fs.unlink(temporary).catch(() => {});
+  }
+  installationProgress(win, end, changed ? `${changed} fichier(s) EPSILON mis à jour` : 'Fichiers EPSILON à jour');
+  return { changed, total: files.length };
 }
+
 function offlineUuid(name) {
   const bytes = crypto.createHash('md5').update(`OfflinePlayer:${name}`).digest();
   bytes[6] = (bytes[6] & 0x0f) | 0x30; bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -413,33 +515,186 @@ function offlineUuid(name) {
 }
 async function checkJava(javaPath) {
   if (!javaPath || !fsSync.existsSync(javaPath)) throw new Error('Java est absent.');
-  return new Promise((resolve, reject) => { const p=spawn(javaPath,['-version']); let out=''; p.stderr.on('data',d=>out+=d); p.on('error',reject); p.on('close',c=>{const m=out.match(/version "(\d+)/);c===0&&m&&Number(m[1])>=21?resolve(out):reject(new Error('Java 21 ou supérieur est nécessaire.'));}); });
+  const consoleJava = path.join(path.dirname(javaPath), 'java.exe');
+  const probe = process.platform === 'win32' && path.basename(javaPath).toLowerCase() === 'javaw.exe'
+    && fsSync.existsSync(consoleJava) ? consoleJava : javaPath;
+  return new Promise((resolve, reject) => {
+    const child = spawn(probe, ['-version'], { windowsHide: true, timeout: 10000 });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding('utf8');
+      stream.on('data', chunk => { output += chunk; });
+    }
+    child.once('error', reject);
+    child.once('close', code => {
+      const match = output.match(/version "(\d+)/);
+      if (code === 0 && match && Number(match[1]) >= 21) resolve();
+      else reject(new Error('Java 21 ou supérieur est nécessaire.'));
+    });
+  });
 }
+
 async function findJava(dir) {
-  for (const entry of await fs.readdir(dir,{withFileTypes:true})) {
-    const item=path.join(dir,entry.name);
-    if(entry.isDirectory()){const found=await findJava(item);if(found)return found;}
-    else if(((process.platform==='win32'&&entry.name.toLowerCase()==='javaw.exe')||(process.platform!=='win32'&&entry.name==='java'))&&path.basename(path.dirname(item)).toLowerCase()==='bin')return item;
+  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+    const item = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const found = await findJava(item);
+      if (found) return found;
+    } else {
+      const executable = process.platform === 'win32' ? 'javaw.exe' : 'java';
+      if (entry.name.toLowerCase() === executable && path.basename(dir).toLowerCase() === 'bin') return item;
+    }
   }
   return null;
 }
+
 async function ensureJava(settings, win) {
-  try { await checkJava(settings.javaPath); return settings.javaPath; } catch (_) {}
-  const runtimeRoot=path.join(settings.instancePath,'runtime','java-21');
-  try { const existing=await findJava(runtimeRoot);if(existing){await checkJava(existing);await saveSettings({...settings,javaPath:existing});return existing;} } catch (_) {}
-  await fs.mkdir(runtimeRoot,{recursive:true});
-  const isMac=process.platform==='darwin';
-  if(process.platform!=='win32'&&!isMac)throw new Error('Ce système n’est pas encore pris en charge.');
-  const archive=path.join(app.getPath('temp'),isMac?'epsilon-java21.tar.gz':'epsilon-java21.zip');
-  const os=isMac?'mac':'windows',arch=process.arch==='arm64'?'aarch64':'x64';
-  win.webContents.send('sync-progress',{percent:5,message:'Installation automatique de Java 21…'});
-  await download(`https://api.adoptium.net/v3/binary/latest/21/ga/${os}/${arch}/jre/hotspot/normal/eclipse`,archive,ratio=>win.webContents.send('sync-progress',{percent:Math.round(5+ratio*18),message:`Téléchargement de Java 21 — ${Math.round(ratio*100)}%`}));
-  win.webContents.send('sync-progress',{percent:24,message:'Préparation du moteur Java…'});
-  if(isMac){const tar=require('tar');await tar.x({file:archive,cwd:runtimeRoot});}else await extractZip(archive,{dir:runtimeRoot});
-  await fs.unlink(archive).catch(()=>{});
-  const javaPath=await findJava(runtimeRoot);if(!javaPath)throw new Error('Le runtime Java téléchargé est incomplet.');
-  await checkJava(javaPath);await saveSettings({...settings,javaPath});return javaPath;
+  try {
+    await checkJava(settings.javaPath);
+    return settings.javaPath;
+  } catch (_) {}
+
+  const runtimeRoot = path.resolve(settings.instancePath, 'runtime', 'java-21');
+  try {
+    const existing = await findJava(runtimeRoot);
+    if (existing) {
+      await checkJava(existing);
+      return existing;
+    }
+  } catch (_) {}
+
+  const platform = process.platform === 'darwin' ? 'mac' : 'windows';
+  if (!['darwin', 'win32'].includes(process.platform)) throw new Error('Ce système n’est pas encore pris en charge.');
+  const arch = process.arch === 'arm64' ? 'aarch64' : 'x64';
+  const url = `https://api.adoptium.net/v3/binary/latest/21/ga/${platform}/${arch}/jre/hotspot/normal/eclipse`;
+  await fs.mkdir(runtimeRoot, { recursive: true });
+
+  return retryInstallation(async () => {
+    const directory = await fs.mkdtemp(path.join(runtimeRoot, 'runtime-'));
+    const archive = path.join(directory, platform === 'mac' ? 'java.tar.gz' : 'java.zip');
+    let complete = false;
+    try {
+      installationProgress(win, 5, 'Téléchargement de Java 21…');
+      await download(url, archive, { onProgress: ratio => {
+        installationProgress(win, Math.round(5 + ratio * 18), `Téléchargement de Java 21 — ${Math.round(ratio * 100)} %`);
+      } });
+      installationProgress(win, 24, 'Préparation du moteur Java…');
+      if (platform === 'mac') await require('tar').x({ file: archive, cwd: directory });
+      else await extractZip(archive, { dir: directory });
+      const executable = await findJava(directory);
+      if (!executable) throw new Error('Le runtime Java téléchargé est incomplet.');
+      await checkJava(executable);
+      complete = true;
+      return executable;
+    } finally {
+      if (!complete && path.dirname(directory) === runtimeRoot) {
+        await fs.rm(directory, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
+      } else {
+        await fs.unlink(archive).catch(() => {});
+      }
+    }
+  }, 'Installation de Java 21', attempt => {
+    installationProgress(win, 5, `Reprise de l’installation de Java (${attempt}/3)…`);
+  });
 }
+
+async function prepareMinecraftFiles(instancePath, minecraftVersion, win) {
+  const { getVersionList, installVersion, installFabric, installResolvedLibraries } = await import('@xmcl/installer');
+  const { Version, MinecraftFolder, diagnose } = await import('@xmcl/core');
+  const folder = MinecraftFolder.from(instancePath);
+  const loader = '0.19.3';
+  const fabricVersion = `${minecraftVersion}-fabric${loader}`;
+
+  async function ensureProfile(id, valid, installProfile, percent, name) {
+    const file = folder.getVersionJson(id);
+    async function isReady() {
+      const profile = await readJson(file).catch(error => {
+        if (error.code === 'ENOENT' || error instanceof SyntaxError) return null;
+        throw error;
+      });
+      return profile?.id === id && valid(profile);
+    }
+    if (await isReady()) return;
+    installationProgress(win, percent, `Préparation de ${name}…`);
+    await retryInstallation(async () => {
+      await fs.rm(file, { force: true });
+      await installProfile();
+      if (!await isReady()) throw new Error('Profil Minecraft incomplet.');
+    }, `Préparation de ${name}`, attempt => {
+      installationProgress(win, percent, `Reprise de la préparation de ${name} (${attempt}/3)…`);
+    });
+  }
+
+  const metadataFetch = async (url, options) => {
+    const response = await fetch(url, { ...options, signal: AbortSignal.timeout(30000) });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+    }
+    return response;
+  };
+  await ensureProfile(minecraftVersion, profile => profile.downloads?.client?.sha1 && profile.assetIndex?.sha1, async () => {
+    const manifest = await getVersionList({ fetch: metadataFetch });
+    const entry = manifest.versions?.find(item => item.id === minecraftVersion);
+    if (!entry) throw new Error(`Version ${minecraftVersion} introuvable dans le manifeste Minecraft.`);
+    await installVersion(entry, instancePath);
+  }, 43, `Minecraft ${minecraftVersion}`);
+  await ensureProfile(fabricVersion, profile => profile.inheritsFrom === minecraftVersion && typeof profile.mainClass === 'string', () => {
+    return installFabric({ minecraftVersion, version: loader, minecraft: instancePath, side: 'client', fetch: metadataFetch });
+  }, 55, 'Fabric');
+
+  const version = await Version.parse(folder, fabricVersion);
+  const index = version.assetIndex;
+  const logging = version.logging?.client?.file;
+  const metadata = [{ source: index.url, target: folder.getAssetsIndex(version.assets), hash: index.sha1, algorithm: 'sha1' }];
+  if (logging) {
+    metadata.push({ source: logging.url, target: folder.getLogConfig(logging.id), hash: logging.sha1, algorithm: 'sha1' });
+  }
+  await runFileJobs(metadata, async item => {
+    const current = await fileHash(item.target, item.algorithm).catch(error => {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    });
+    if (current === item.hash) return;
+    installationProgress(win, 61, 'Téléchargement des fichiers de configuration Minecraft…');
+    await installVerifiedFile(item, attempt => {
+      installationProgress(win, 61, `Reprise des fichiers de configuration (${attempt}/3)…`);
+    });
+  });
+
+  installationProgress(win, 66, 'Vérification des fichiers Minecraft…');
+  const report = await diagnose(fabricVersion, instancePath);
+  const issues = [...new Map(report.issues.map(issue => [issue.file, issue])).values()];
+  if (!issues.length) return version;
+
+  let completed = 0;
+  const percent = () => 68 + Math.round(27 * completed / issues.length);
+  const progress = () => installationProgress(win, percent(), `Installation des fichiers Minecraft ${completed}/${issues.length}`);
+  progress();
+
+  await runFileJobs(issues, async issue => {
+    const onRetry = attempt => installationProgress(win, percent(), `Reprise de ${path.basename(issue.file)} (${attempt}/3)…`);
+    if (issue.role === 'library' && issue.library && !issue.library.download.sha1) {
+      await retryInstallation(() => installResolvedLibraries([issue.library], instancePath), `Installation de ${path.basename(issue.file)}`, onRetry);
+    } else {
+      const downloadInfo = issue.role === 'library' ? issue.library?.download
+        : issue.role === 'minecraftJar' ? version.downloads.client : null;
+      const hash = issue.role === 'asset' ? issue.expectedChecksum : downloadInfo?.sha1;
+      const source = issue.role === 'asset'
+        ? `https://resources.download.minecraft.net/${hash?.slice(0, 2)}/${hash}`
+        : downloadInfo?.url;
+      if (!/^https:\/\//i.test(source || '') || !/^[a-f0-9]{40}$/i.test(hash)) {
+        throw new Error(`Impossible de réparer ${path.basename(issue.file)} (${issue.role}).`);
+      }
+      await installVerifiedFile({ source, target: issue.file, hash, algorithm: 'sha1' }, onRetry);
+    }
+    completed++;
+    if (completed % 25 === 0 || completed === issues.length) progress();
+  });
+
+  return version;
+}
+
 async function installAndLaunch(win, profile) {
   const settings = await loadSettings();
   const serverStatus=await accountApi('/v1/server-status').catch(error=>{
@@ -453,56 +708,10 @@ async function installAndLaunch(win, profile) {
   if (!/^[A-Za-z0-9_]{3,16}$/.test(username)) throw new Error('Le pseudo doit contenir 3 à 16 lettres, chiffres ou _.');
   const javaPath=await ensureJava(settings,win);
   await saveSettings({ ...settings, username, javaPath });
-  win.webContents.send('sync-progress', { percent: 3, message: 'Synchronisation EPSILON…' });
-  await synchronize(win);
-  const { getVersionList, install, installVersion, installAssets, installFabric, installDependencies } = await import('@xmcl/installer');
-  const { launch, Version } = await import('@xmcl/core');
-  const versionJson = path.join(settings.instancePath, 'versions', settings.minecraftVersion, `${settings.minecraftVersion}.json`);
-  if (!fsSync.existsSync(versionJson)) {
-    win.webContents.send('sync-progress', { percent: 15, message: `Installation de Minecraft ${settings.minecraftVersion}…` });
-    const list = await getVersionList(); const meta = list.versions.find(v => v.id === settings.minecraftVersion);
-    if (!meta) throw new Error(`Minecraft ${settings.minecraftVersion} est introuvable.`);
-    await install(meta, settings.instancePath);
-  }
-  if(!(await validJsonFile(versionJson))){await fs.unlink(versionJson).catch(()=>{});throw new Error('Installation Minecraft incomplète. Relancez le jeu pour la réparer.');}
-  const vanillaVersion=await Version.parse(settings.instancePath,settings.minecraftVersion);
-  const assetIndex=path.join(settings.instancePath,'assets','indexes',`${vanillaVersion.assets}.json`);
-  if(!(await validJsonFile(assetIndex))){
-    win.webContents.send('sync-progress',{percent:72,message:'Réparation de l’index des assets Minecraft…'});
-    await fs.unlink(assetIndex).catch(()=>{});
-    for(let attempt=1;attempt<=3;attempt++){
-      await installAssets(vanillaVersion);
-      if(await validJsonFile(assetIndex))break;
-      await fs.unlink(assetIndex).catch(()=>{});
-      if(attempt===3)throw new Error('Impossible de réparer les assets Minecraft. Vérifiez votre connexion puis réessayez.');
-    }
-  }
-  const fabricLoader='0.19.3',fabricVersion=`${settings.minecraftVersion}-fabric${fabricLoader}`;
-  const fabricJson=path.join(settings.instancePath,'versions',fabricVersion,`${fabricVersion}.json`);
-  if(!(await validJsonFile(fabricJson))){
-    await fs.unlink(fabricJson).catch(()=>{});
-    await runWithProgress(win,()=>installFabric({minecraftVersion:settings.minecraftVersion,version:fabricLoader,minecraft:settings.instancePath,side:'client'}),{start:60,end:65,message:'Installation du moteur TomizeCorp…'});
-    if(!(await validJsonFile(fabricJson)))throw new Error('Le moteur TomizeCorp est incomplet. Vérifiez votre connexion puis réessayez.');
-  }
-  let resolvedVersion=await Version.parse(settings.instancePath,fabricVersion);
-  win.webContents.send('sync-progress',{percent:66,message:'Vérification des bibliothèques du moteur…'});
-  let repairReport=await repairMinecraftFiles(resolvedVersion,win);
-  if(repairReport.issues.length){
-    win.webContents.send('sync-progress',{percent:88,message:`Réparation approfondie de ${repairReport.issues.length} fichier(s)…`});
-    if(repairReport.issues.some(issue=>issue.role==='minecraftJar')){
-      const list=await getVersionList(),versions=[...new Set(repairReport.issues.filter(issue=>issue.role==='minecraftJar').map(issue=>issue.version||settings.minecraftVersion))];
-      for(const versionId of versions){const meta=list.versions.find(item=>item.id===versionId);if(meta)await installVersion(meta,settings.instancePath);}
-    }
-    if(repairReport.issues.some(issue=>issue.role==='versionJson')){
-      await fs.unlink(fabricJson).catch(()=>{});await installFabric({minecraftVersion:settings.minecraftVersion,version:fabricLoader,minecraft:settings.instancePath,side:'client'});
-    }
-    resolvedVersion=await Version.parse(settings.instancePath,fabricVersion);
-    await installDependencies(resolvedVersion);
-    repairReport=await repairMinecraftFiles(resolvedVersion,win);
-  }
-  if(repairReport.issues.length){const roles=repairReport.issues.reduce((result,issue)=>{result[issue.role]=(result[issue.role]||0)+1;return result;},{});throw new Error(`${repairReport.issues.length} fichier(s) Minecraft restent incomplets (${Object.entries(roles).map(([role,count])=>`${role}: ${count}`).join(', ')}). Vérifiez l’espace disque et la connexion, puis réessayez.`);}
-  win.webContents.send('sync-progress',{percent:95,message:'Fichiers Minecraft vérifiés'});
-  win.webContents.send('sync-progress', { percent: 96, message: 'Connexion directe au serveur…' });
+  await synchronize(win, settings, { start: 25, end: 42 });
+  const version = await prepareMinecraftFiles(settings.instancePath, settings.minecraftVersion, win);
+  const { launch } = await import('@xmcl/core');
+  installationProgress(win, 96, 'Démarrage de Minecraft…');
   const account=microsoft?null:(await localAccounts())[username.toLowerCase()];
   const remoteSkin=activeSession?.type==='remote'?activeSession.skinPath:'';
   const skinPath=remoteSkin&&fsSync.existsSync(remoteSkin)?remoteSkin:(account?.skinPath&&fsSync.existsSync(account.skinPath)?account.skinPath:'');
@@ -512,8 +721,8 @@ async function installAndLaunch(win, profile) {
   await enableTomizeResourcePack(settings.instancePath);
   await restoreMusicPreference(settings.instancePath);
   const jvmArgs=['-XX:+UseG1GC','-XX:MaxGCPauseMillis=100','-XX:+UseStringDeduplication',...(resources.lowEnd?['-XX:G1HeapRegionSize=4M']:[]),...(skinPath?[`-Depsilon.skin=${skinPath}`,`-Depsilon.username=${username}`]:[])];
-  const child = await launch({ gamePath: settings.instancePath, javaPath, version: fabricVersion, versionName: 'TomizeCorp', versionType: 'TomizeCorp', gameName: 'TomizeCorp', gameProfile: { name: username, id: microsoft ? activeSession.id : offlineUuid(username) }, accessToken: microsoft ? activeSession.accessToken : '0', userType: microsoft ? 'mojang' : 'legacy', launcherName: 'TomizeCorpLauncher', launcherBrand: 'TomizeCorp', minMemory: resources.minMemory, maxMemory: resources.maxMemory, extraJVMArgs:jvmArgs, extraExecOption: { detached: true, stdio: ['ignore', 'ignore', 'pipe'] } });
-  await trackMinecraftProcess(child, win, settings.instancePath, fabricVersion);
+  const child = await launch({ gamePath: settings.instancePath, javaPath, version, versionName: 'TomizeCorp', versionType: 'TomizeCorp', gameName: 'TomizeCorp', gameProfile: { name: username, id: microsoft ? activeSession.id : offlineUuid(username) }, accessToken: microsoft ? activeSession.accessToken : '0', userType: microsoft ? 'mojang' : 'legacy', launcherName: 'TomizeCorpLauncher', launcherBrand: 'TomizeCorp', minMemory: resources.minMemory, maxMemory: resources.maxMemory, extraJVMArgs:jvmArgs, extraExecOption: { detached: true, stdio: ['ignore', 'ignore', 'pipe'] } });
+  await trackMinecraftProcess(child, win, settings.instancePath, version.id);
   return { started: true };
 }
 
@@ -646,6 +855,7 @@ app.whenReady().then(() => {
     if (!win) throw new Error('La fenêtre du launcher est indisponible.');
     setGameState(win, 'starting');
     try {
+      if (manualSync) await manualSync.catch(() => {});
       return await installAndLaunch(win, profile);
     } catch (error) {
       setGameState(win, 'idle');
@@ -656,7 +866,14 @@ app.whenReady().then(() => {
   ipcMain.handle('file:pick', async () => (await dialog.showOpenDialog({ properties: ['openFile'], filters: [{ name: 'Exécutable', extensions: ['exe'] }] })).filePaths[0] || null);
   ipcMain.handle('instance:open', async () => shell.openPath((await loadSettings()).instancePath));
   ipcMain.handle('server:copy', async (_, address) => require('electron').clipboard.writeText(address));
-  ipcMain.handle('sync:start', async event => synchronize(BrowserWindow.fromWebContents(event.sender)));
+  ipcMain.handle('sync:start', event => {
+    if (gameState !== 'idle') throw new Error('Minecraft est déjà en cours de préparation ou ouvert.');
+    if (!manualSync) {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      manualSync = loadSettings().then(settings => synchronize(win, settings)).finally(() => { manualSync = null; });
+    }
+    return manualSync;
+  });
   ipcMain.handle('play', () => { createEpsilonWindow(); return true; });
   configureAutoUpdater();
   createWindow();

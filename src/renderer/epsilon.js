@@ -69,14 +69,9 @@ window.launcher.onGameState(state => {
 });
 
 $('launchButton').onclick = async () => {
-  if (launching || gameState !== 'idle') return;
+  if (launching || gameState !== 'idle' || !serverOnline) return;
   busy(true);
   try {
-    await refreshServerStatus();
-    if (!serverOnline) {
-      toast('EPSILON est actuellement hors ligne.');
-      return;
-    }
     await window.launcher.launchGame({ username: $('username').value });
     toast('Minecraft démarre…');
   } catch (error) {
