@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
-let config;
 let serverOnline = false;
 let launching = false;
+let gameState = 'idle';
 
 function toast(message) {
   const element = $('toast');
@@ -12,12 +12,11 @@ function toast(message) {
 
 function updateLaunchButton() {
   const button = $('launchButton');
-  button.disabled = launching || !serverOnline;
-  if (!launching) {
-    button.querySelector('small').textContent = serverOnline
-      ? 'Connexion directe à EPSILON'
-      : 'Serveur actuellement hors ligne';
-  }
+  button.disabled = launching || gameState !== 'idle' || !serverOnline;
+  let message = serverOnline ? 'Connexion directe à EPSILON' : 'Serveur actuellement hors ligne';
+  if (gameState === 'running') message = 'Minecraft est déjà ouvert';
+  else if (launching || gameState === 'starting') message = 'Préparation de Minecraft…';
+  button.querySelector('small').textContent = message;
 }
 
 function busy(value) {
@@ -54,24 +53,30 @@ window.launcher.onProgress(progress => {
 });
 
 async function init() {
-  config = await window.launcher.settings();
+  const config = await window.launcher.settings();
   $('username').value = config.authMode === 'microsoft'
     ? (config.displayName || 'Compte Microsoft')
     : (config.username || '');
   $('username').readOnly = config.authMode === 'microsoft';
+  gameState = await window.launcher.gameState();
   await refreshServerStatus();
   setInterval(refreshServerStatus, 15000);
 }
 
+window.launcher.onGameState(state => {
+  gameState = state;
+  updateLaunchButton();
+});
+
 $('launchButton').onclick = async () => {
-  await refreshServerStatus();
-  if (!serverOnline) {
-    toast('EPSILON est actuellement hors ligne.');
-    return;
-  }
+  if (launching || gameState !== 'idle') return;
   busy(true);
   try {
-    await window.launcher.saveSettings({ ...config, username: $('username').value });
+    await refreshServerStatus();
+    if (!serverOnline) {
+      toast('EPSILON est actuellement hors ligne.');
+      return;
+    }
     await window.launcher.launchGame({ username: $('username').value });
     toast('Minecraft démarre…');
   } catch (error) {

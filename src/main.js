@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const os = require('os');
 const https = require('https');
 const { spawn } = require('child_process');
+const { once } = require('events');
 const { pipeline } = require('stream/promises');
 const extractZip = require('extract-zip');
 const DiscordRPC = require('discord-rpc');
@@ -16,13 +17,16 @@ let activeSession = null;
 let hubWindow = null;
 let tray = null;
 let discordClient = null;
-let discordMode = 'tomize';
+let discordActivity = null;
 let discordRetryTimer = null;
+let gameState = 'idle';
 let autoUpdaterRef = null;
 let updateAvailable = false;
 let updateState = { state: 'checking', message: 'Recherche des mises à jour…', percent: 0 };
 function assertUpdateComplete(){if(['checking','available','downloading','ready','failed','installing'].includes(updateState.state))throw new Error('Installez la mise à jour TomizeCorpLauncher avant de continuer.');}
 app.setAppUserModelId('fr.tomizecorp.launcher');
+const ownsInstance = app.requestSingleInstanceLock();
+if (!ownsInstance) app.quit();
 
 function hardwareProfile() {
   const totalMemory=Math.round(os.totalmem()/1024/1024),cpuCount=Math.max(1,os.cpus()?.length||1);
@@ -41,27 +45,17 @@ async function prepareLowEndOptions(instancePath,resources) {
   await fs.mkdir(instancePath,{recursive:true});await fs.writeFile(optionsPath,options,'utf8');
 }
 
-async function enableAzertyDefaults(instancePath) {
+async function repairLegacyKeyBindings(instancePath) {
   const markerPath=path.join(instancePath,'.tomize-azerty-v1');
-  if(fsSync.existsSync(markerPath))return;
   const optionsPath=path.join(instancePath,'options.txt');
-  await fs.mkdir(instancePath,{recursive:true});
-  let options=fsSync.existsSync(optionsPath)?await fs.readFile(optionsPath,'utf8'):'';
-  const bindings=[
-    ['key_key.forward','key.keyboard.w','key.keyboard.w'],
-    ['key_key.left','key.keyboard.a','key.keyboard.a'],
-    ['key_key.back','key.keyboard.s','key.keyboard.s'],
-    ['key_key.right','key.keyboard.d','key.keyboard.d'],
-    ['key_key.drop','key.keyboard.q','key.keyboard.q']
-  ];
-  for(const [name,vanilla,azerty] of bindings){
-    const pattern=new RegExp(`^${name.replaceAll('.','\\.')}:([^\\r\\n]+)$`,'m');
-    const match=options.match(pattern);
-    if(!match)options+=`${options&&!options.endsWith(os.EOL)?os.EOL:''}${name}:${azerty}${os.EOL}`;
-    else if(match[1]===vanilla)options=options.replace(pattern,`${name}:${azerty}`);
-  }
-  await fs.writeFile(optionsPath,options,'utf8');
-  await fs.writeFile(markerPath,'AZERTY TomizeCorp v1'+os.EOL,'utf8');
+  if (!fsSync.existsSync(markerPath) || !fsSync.existsSync(optionsPath)) return;
+  const options = await fs.readFile(optionsPath, 'utf8');
+  if (/^version:\d+\r?$/m.test(options)) return;
+
+  // The old setup wrote modern key names into files that Minecraft reads as legacy options.
+  const injectedBindings = /^key_key\.(?:forward:key\.keyboard\.w|left:key\.keyboard\.a|back:key\.keyboard\.s|right:key\.keyboard\.d|drop:key\.keyboard\.q)(?:\r?\n|$)/gm;
+  const repaired = options.replace(injectedBindings, '');
+  if (repaired !== options) await fs.writeFile(optionsPath, repaired, 'utf8');
 }
 
 async function enableTomizeResourcePack(instancePath) {
@@ -107,9 +101,8 @@ async function restoreMusicPreference(instancePath) {
 function watchMusicPreference(instancePath) {
   const preferencePath=path.join(instancePath,'.tomize-player-preferences.json');
   const optionsPath=path.join(instancePath,'options.txt');
-  let stopped=false;
   const capture=async()=>{
-    if(stopped||!fsSync.existsSync(optionsPath))return;
+    if(!fsSync.existsSync(optionsPath))return;
     try{
       const match=(await fs.readFile(optionsPath,'utf8')).match(musicPreferencePattern),music=match?Number(match[1]):NaN;
       if(Number.isFinite(music)&&music>=0&&music<=1){
@@ -119,9 +112,15 @@ function watchMusicPreference(instancePath) {
       }
     }catch(error){console.warn('Sauvegarde du volume musical impossible :',error.message);}
   };
-  fsSync.watchFile(optionsPath,{interval:500,persistent:false},capture);
-  capture();
-  return async()=>{await capture();stopped=true;fsSync.unwatchFile(optionsPath,capture);};
+  let pending = Promise.resolve();
+  const queueCapture = () => { pending = pending.then(capture); };
+  fsSync.watchFile(optionsPath, { interval: 500, persistent: false }, queueCapture);
+  queueCapture();
+  return async () => {
+    fsSync.unwatchFile(optionsPath, queueCapture);
+    await pending;
+    await capture();
+  };
 }
 
 async function readJson(file) { return JSON.parse(await fs.readFile(file, 'utf8')); }
@@ -195,34 +194,93 @@ async function remoteSession(required=true) {
   if(!token){if(required)throw new Error('Reconnectez-vous à votre compte TomizeCorp.');return null;}
   try{const result=await accountApi('/v1/me',{token});activeSession={type:'remote',name:result.account.username,id:result.account.id,token};await cacheRemoteSkin(result.account);return{token,...result};}catch(error){if(error.status===401){await clearAccountToken();activeSession=null;}throw error;}
 }
-function retryDiscordActivity() {
+function isCurrentDiscordActivity(activity) {
+  return activity === discordActivity && !app.isQuitting;
+}
+
+function retryDiscordActivity(activity) {
+  if (!isCurrentDiscordActivity(activity)) return;
   clearTimeout(discordRetryTimer);
-  if (!app.isQuitting) discordRetryTimer=setTimeout(()=>connectDiscordActivity(discordMode).catch(()=>{}),10000);
+  discordRetryTimer = setTimeout(() => connectDiscordActivity(activity).catch(() => {}), 10000);
 }
-async function connectDiscordActivity(mode) {
-  const settings=await loadSettings(),discord=settings.discord||{};
-  const epsilon=mode==='epsilon',clientId=epsilon?discord.epsilonApplicationId:discord.tomizeCorpApplicationId;
-  if(mode!==discordMode)return;
-  if(discordClient){const previous=discordClient;discordClient=null;try{previous.destroy()}catch(_){}}
-  if(!/^\d{17,20}$/.test(clientId||'')){retryDiscordActivity();return;}
-  DiscordRPC.register(clientId);const client=new DiscordRPC.Client({transport:'ipc'});discordClient=client;
-  const basicActivity={details:epsilon?'Survie EPSILON':'TomizeCorp',state:epsilon?'Connecté à EPSILON':'Dans le launcher',startTimestamp:new Date(),instance:false};
-  client.once('ready',async()=>{if(client!==discordClient||mode!==discordMode)return;clearTimeout(discordRetryTimer);try{await client.setActivity({...basicActivity,largeImageKey:epsilon?discord.epsilonLargeImageKey:discord.tomizeCorpLargeImageKey,largeImageText:epsilon?'EPSILON':'TomizeCorp'});}catch(_){try{await client.setActivity(basicActivity);}catch(_){retryDiscordActivity();}}});
-  client.on('disconnected',()=>{if(client===discordClient){discordClient=null;retryDiscordActivity();}});
-  client.on('error',()=>{if(client===discordClient){discordClient=null;retryDiscordActivity();}});
-  try{await client.login({clientId});}catch(_){if(discordClient===client)discordClient=null;retryDiscordActivity();}
+
+async function connectDiscordActivity(activity) {
+  const settings = await loadSettings();
+  if (!isCurrentDiscordActivity(activity)) return;
+  const discord = settings.discord || {};
+  const epsilon = activity.mode === 'epsilon';
+  const clientId = epsilon ? discord.epsilonApplicationId : discord.tomizeCorpApplicationId;
+  if (!/^\d{17,20}$/.test(clientId || '')) return;
+
+  DiscordRPC.register(clientId);
+  const client = new DiscordRPC.Client({ transport: 'ipc' });
+  const connection = { client, pid: activity.pid, ready: false };
+  discordClient = connection;
+  const reconnect = () => {
+    if (discordClient !== connection) return;
+    discordClient = null;
+    client.destroy().catch(() => {});
+    retryDiscordActivity(activity);
+  };
+  client.once('disconnected', reconnect);
+  client.on('error', reconnect);
+
+  try {
+    await client.login({ clientId });
+    if (discordClient !== connection || !isCurrentDiscordActivity(activity)) {
+      client.destroy().catch(() => {});
+      return;
+    }
+    connection.ready = true;
+    const presence = {
+      details: epsilon ? 'Survie EPSILON' : 'TomizeCorp',
+      state: epsilon ? 'Minecraft en cours' : 'Dans le launcher',
+      startTimestamp: activity.startedAt,
+      instance: false
+    };
+    try {
+      await client.setActivity({
+        ...presence,
+        largeImageKey: epsilon ? discord.epsilonLargeImageKey : discord.tomizeCorpLargeImageKey,
+        largeImageText: epsilon ? 'EPSILON' : 'TomizeCorp'
+      }, activity.pid);
+    } catch (error) {
+      if (discordClient === connection && isCurrentDiscordActivity(activity)) {
+        await client.setActivity(presence, activity.pid);
+      }
+    }
+  } catch (error) {
+    reconnect();
+  }
 }
-async function setDiscordMode(mode) {
-  discordMode=mode;clearTimeout(discordRetryTimer);return connectDiscordActivity(mode);
-}
-async function clearDiscordActivity() {
-  discordMode='off';
+
+async function replaceDiscordActivity(activity) {
+  discordActivity = activity;
   clearTimeout(discordRetryTimer);
-  const client=discordClient;
-  discordClient=null;
-  if(!client)return;
-  try{await client.clearActivity();}catch(_){}
-  try{client.destroy();}catch(_){}
+  const previous = discordClient;
+  discordClient = null;
+  if (previous) {
+    const { client, pid, ready } = previous;
+    if (ready) {
+      let timeout;
+      try {
+        await Promise.race([
+          client.clearActivity(pid),
+          new Promise(resolve => { timeout = setTimeout(resolve, 750); })
+        ]);
+      } catch (_) {
+        // Discord may close its IPC connection before acknowledging the clear.
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+    client.destroy().catch(() => {});
+  }
+  if (activity && isCurrentDiscordActivity(activity)) await connectDiscordActivity(activity);
+}
+
+function setDiscordMode(mode, pid = process.pid) {
+  return replaceDiscordActivity({ mode, pid, startedAt: new Date() });
 }
 function configureAutoUpdater() {
   if(!app.isPackaged){updateState={state:'disabled'};return;}
@@ -450,20 +508,62 @@ async function installAndLaunch(win, profile) {
   const skinPath=remoteSkin&&fsSync.existsSync(remoteSkin)?remoteSkin:(account?.skinPath&&fsSync.existsSync(account.skinPath)?account.skinPath:'');
   const resources=hardwareProfile();
   await prepareLowEndOptions(settings.instancePath,resources);
-  await enableAzertyDefaults(settings.instancePath);
+  await repairLegacyKeyBindings(settings.instancePath);
   await enableTomizeResourcePack(settings.instancePath);
   await restoreMusicPreference(settings.instancePath);
   const jvmArgs=['-XX:+UseG1GC','-XX:MaxGCPauseMillis=100','-XX:+UseStringDeduplication',...(resources.lowEnd?['-XX:G1HeapRegionSize=4M']:[]),...(skinPath?[`-Depsilon.skin=${skinPath}`,`-Depsilon.username=${username}`]:[])];
-  const child = await launch({ gamePath: settings.instancePath, javaPath, version: fabricVersion, versionName: 'TomizeCorp', versionType: 'TomizeCorp', gameName: 'TomizeCorp', gameProfile: { name: username, id: microsoft ? activeSession.id : offlineUuid(username) }, accessToken: microsoft ? activeSession.accessToken : '0', userType: microsoft ? 'mojang' : 'legacy', launcherName: 'TomizeCorpLauncher', launcherBrand: 'TomizeCorp', minMemory: resources.minMemory, maxMemory: resources.maxMemory, extraJVMArgs:jvmArgs, extraExecOption: { detached: true } });
-  const stopMusicWatcher=watchMusicPreference(settings.instancePath);
-  setDiscordMode('epsilon').catch(()=>{});
-  let gameFinished=false;
-  const finishGame=code=>{if(gameFinished)return;gameFinished=true;stopMusicWatcher().catch(()=>{});clearDiscordActivity().catch(()=>{});if(code&&code!==0&&!win.isDestroyed()){win.show();win.focus();dialog.showMessageBox(win,{type:'error',title:'Minecraft s’est arrêté',message:'Minecraft a rencontré un problème.',detail:`Code de sortie : ${code}. Le launcher a été conservé pour permettre de réessayer.`}).catch(()=>{});}};
-  child.once('error',error=>{if(!gameFinished){gameFinished=true;stopMusicWatcher().catch(()=>{});clearDiscordActivity().catch(()=>{});}if(!win.isDestroyed()){win.show();dialog.showMessageBox(win,{type:'error',title:'Minecraft ne peut pas démarrer',message:'Le jeu n’a pas pu être lancé.',detail:error.message}).catch(()=>{});}});
-  child.once('exit',finishGame);
-  child.once('close',finishGame);
-  child.unref(); win.webContents.send('sync-progress', { percent: 100, message: 'Minecraft lancé sur EPSILON' });
-  setTimeout(() => win.hide(), 1200); return { started: true };
+  const child = await launch({ gamePath: settings.instancePath, javaPath, version: fabricVersion, versionName: 'TomizeCorp', versionType: 'TomizeCorp', gameName: 'TomizeCorp', gameProfile: { name: username, id: microsoft ? activeSession.id : offlineUuid(username) }, accessToken: microsoft ? activeSession.accessToken : '0', userType: microsoft ? 'mojang' : 'legacy', launcherName: 'TomizeCorpLauncher', launcherBrand: 'TomizeCorp', minMemory: resources.minMemory, maxMemory: resources.maxMemory, extraJVMArgs:jvmArgs, extraExecOption: { detached: true, stdio: ['ignore', 'ignore', 'pipe'] } });
+  await trackMinecraftProcess(child, win, settings.instancePath, fabricVersion);
+  return { started: true };
+}
+
+async function trackMinecraftProcess(child, win, instancePath, version) {
+  const stopMusicWatcher = watchMusicPreference(instancePath);
+  let hideTimer;
+  let stderr = '';
+  let started = false;
+  const diagnosticPath = path.join(instancePath, 'logs', 'launcher-crash.log');
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-32768); });
+  child.once('close', (code, signal) => {
+    if (!started || (code === 0 && !signal)) return;
+    const report = `${new Date().toISOString()} — Minecraft ${version}\nSortie : ${signal || code}\n\n${stderr}`;
+    fs.mkdir(path.dirname(diagnosticPath), { recursive: true })
+      .then(() => fs.writeFile(diagnosticPath, report, 'utf8'))
+      .catch(error => console.warn('Impossible d’écrire le diagnostic Minecraft :', error.message));
+  });
+  child.once('exit', (code, signal) => {
+    clearTimeout(hideTimer);
+    replaceDiscordActivity(null).catch(() => {});
+    stopMusicWatcher().finally(() => setGameState(win, 'idle')).catch(() => {});
+    if ((code !== 0 || signal) && !app.isQuitting && !win.isDestroyed()) {
+      win.show();
+      win.focus();
+      dialog.showMessageBox(win, {
+        type: 'error',
+        title: 'Minecraft s’est arrêté',
+        message: 'Minecraft a rencontré un problème.',
+        detail: `Sortie : ${signal || code}.\nDiagnostic du launcher : ${diagnosticPath}`
+      }).catch(() => {});
+    }
+  });
+  try {
+    await once(child, 'spawn');
+  } catch (error) {
+    await stopMusicWatcher();
+    throw new Error(`Minecraft ne peut pas démarrer : ${error.message}`);
+  }
+  started = true;
+  setGameState(win, 'running');
+  setDiscordMode('epsilon', child.pid).catch(() => {});
+  child.unref();
+  if (!win.isDestroyed()) win.webContents.send('sync-progress', { percent: 100, message: 'Minecraft lancé sur EPSILON' });
+  hideTimer = setTimeout(() => { if (!win.isDestroyed()) win.hide(); }, 1200);
+}
+
+function setGameState(win, state) {
+  gameState = state;
+  if (!win.isDestroyed()) win.webContents.send('game-state', state);
 }
 function protectWindow(win) {
   let recovered=false;
@@ -480,7 +580,7 @@ function createTray() {
   if(tray)return;
   const source=nativeImage.createFromPath(path.join(__dirname,'renderer','assets','tomizecorp-logo.png'));
   const icon=process.platform==='darwin'?source.resize({width:18,height:18}):source.resize({width:16,height:16});
-  tray=new Tray(icon);tray.setToolTip('TomizeCorpLauncher — activité Discord active');
+  tray=new Tray(icon);tray.setToolTip('TomizeCorpLauncher');
   tray.setContextMenu(Menu.buildFromTemplate([
     {label:'Ouvrir TomizeCorpLauncher',click:showLauncherWindow},
     {type:'separator'},
@@ -498,7 +598,7 @@ function createEpsilonWindow() {
   const existing = BrowserWindow.getAllWindows().find(w => w.getTitle() === 'EPSILON — TomizeCorp');
   if (existing) { existing.show(); existing.focus(); return existing; }
   const win = protectWindow(new BrowserWindow({ width: 1020, height: 680, minWidth: 720, minHeight: 520, backgroundColor: '#000000', icon: path.join(__dirname, 'renderer', 'assets', 'tomizecorp-logo.png'), title: 'EPSILON — TomizeCorp',titleBarStyle:'hidden',titleBarOverlay:{color:'#000000',symbolColor:'#ffffff',height:36}, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, spellcheck:false } }));
-  win.loadFile(path.join(__dirname, 'renderer', 'epsilon.html'));setDiscordMode('epsilon').catch(()=>{});return win;
+  win.loadFile(path.join(__dirname, 'renderer', 'epsilon.html'));return win;
 }
 async function authenticateMicrosoft(rememberSession=true) {
   const { Authflow,Titles }=require('prismarine-auth');
@@ -517,6 +617,8 @@ async function authenticateMicrosoft(rememberSession=true) {
   return{name:activeSession.name,mode:'microsoft'};
 }
 app.whenReady().then(() => {
+  if (!ownsInstance) return;
+  app.on('second-instance', showLauncherWindow);
   Menu.setApplicationMenu(null);
   ipcMain.handle('settings:get', loadSettings);
   ipcMain.handle('update:get-state',()=>updateState);
@@ -536,7 +638,20 @@ app.whenReady().then(() => {
   ipcMain.handle('account:get', async () => {const s=await loadSettings();if(!s.authMode)return null;if(s.authMode==='microsoft'){if(!s.displayName)return null;return{mode:'microsoft',username:s.displayName,officialSkin:true,preview:await officialSkinPreview(s.profileId,s.displayName)}}const session=await remoteSession(),account=session.account;let preview='';if(account.skin){const data=Buffer.from(account.skin,'base64'),skinsDir=path.join(app.getPath('userData'),'skins');await fs.mkdir(skinsDir,{recursive:true});const target=path.join(skinsDir,`${account.id}.png`);await fs.writeFile(target,data);activeSession.skinPath=target;preview=`data:image/png;base64,${account.skin}`;}return{mode:'epsilon',username:account.username,email:account.email||'',hasSkin:account.hasSkin,preview};});
   ipcMain.handle('account:update', async (_,value) => {const s=await loadSettings();if(s.authMode!=='epsilon')throw new Error('Les profils Microsoft se modifient sur minecraft.net.');const session=await remoteSession(),result=await accountApi('/v1/account',{method:'PATCH',token:session.token,body:value});activeSession.name=result.account.username;await saveSettings({...s,username:result.account.username,displayName:result.account.username});return{username:result.account.username,hasSkin:result.account.hasSkin};});
   ipcMain.handle('account:skin', async () => {const s=await loadSettings();if(s.authMode!=='epsilon')throw new Error('Le skin Microsoft est géré par votre compte officiel.');const result=await dialog.showOpenDialog(hubWindow,{properties:['openFile'],filters:[{name:'Skin Minecraft PNG',extensions:['png']}]});if(result.canceled||!result.filePaths[0])return null;const source=result.filePaths[0],image=nativeImage.createFromPath(source),size=image.getSize();if(image.isEmpty()||size.width!==64||![32,64].includes(size.height))throw new Error('Le skin doit être un PNG de 64×64 ou 64×32 pixels.');if((await fs.stat(source)).size>2*1024*1024)throw new Error('Le fichier skin est trop volumineux.');const session=await remoteSession(),data=await fs.readFile(source);await accountApi('/v1/skin',{method:'PUT',token:session.token,body:{skin:data.toString('base64')}});const skinsDir=path.join(app.getPath('userData'),'skins');await fs.mkdir(skinsDir,{recursive:true});const target=path.join(skinsDir,`${session.account.id}.png`);await fs.copyFile(source,target);activeSession.skinPath=target;return{path:target,preview:`data:image/png;base64,${data.toString('base64')}`};});
-  ipcMain.handle('game:launch', (event, profile) => {assertUpdateComplete();return installAndLaunch(BrowserWindow.fromWebContents(event.sender), profile);});
+  ipcMain.handle('game:get-state', () => gameState);
+  ipcMain.handle('game:launch', async (event, profile) => {
+    assertUpdateComplete();
+    if (gameState !== 'idle') throw new Error('Minecraft est déjà en cours de lancement ou ouvert.');
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win) throw new Error('La fenêtre du launcher est indisponible.');
+    setGameState(win, 'starting');
+    try {
+      return await installAndLaunch(win, profile);
+    } catch (error) {
+      setGameState(win, 'idle');
+      throw error;
+    }
+  });
   ipcMain.handle('folder:pick', async () => (await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })).filePaths[0] || null);
   ipcMain.handle('file:pick', async () => (await dialog.showOpenDialog({ properties: ['openFile'], filters: [{ name: 'Exécutable', extensions: ['exe'] }] })).filePaths[0] || null);
   ipcMain.handle('instance:open', async () => shell.openPath((await loadSettings()).instancePath));
@@ -549,4 +664,9 @@ app.whenReady().then(() => {
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); else showLauncherWindow(); });
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-app.on('before-quit',()=>{app.isQuitting=true;clearTimeout(discordRetryTimer);if(discordClient){try{discordClient.destroy()}catch(_){}discordClient=null;}});
+app.on('before-quit', event => {
+  app.isQuitting = true;
+  if (!discordActivity && !discordClient) return;
+  event.preventDefault();
+  replaceDiscordActivity(null).finally(() => app.quit()).catch(() => {});
+});

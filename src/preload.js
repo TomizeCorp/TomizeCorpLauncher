@@ -26,5 +26,7 @@ contextBridge.exposeInMainWorld('launcher', {
   forgotPassword: email => ipcRenderer.invoke('auth:forgot-password', email),
   resetPassword: value => ipcRenderer.invoke('auth:reset-password', value),
   launchGame: profile => ipcRenderer.invoke('game:launch', profile),
+  gameState: () => ipcRenderer.invoke('game:get-state'),
+  onGameState: callback => ipcRenderer.on('game-state', (_, value) => callback(value)),
   onProgress: callback => ipcRenderer.on('sync-progress', (_, value) => callback(value))
 });
