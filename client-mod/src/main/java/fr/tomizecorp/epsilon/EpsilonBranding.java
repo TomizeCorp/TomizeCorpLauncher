@@ -1,5 +1,6 @@
 package fr.tomizecorp.epsilon;
 
+import net.minecraft.util.Util;
 import org.lwjgl.glfw.GLFW;
 
 public final class EpsilonBranding {
@@ -11,6 +12,7 @@ public final class EpsilonBranding {
     private EpsilonBranding() {}
 
     public static void setTitle(long handle) {
-        GLFW.glfwSetWindowTitle(handle, TITLE);
+        String title = Util.getOperatingSystem() == Util.OperatingSystem.WINDOWS ? "EpsilonLauncher" : TITLE;
+        GLFW.glfwSetWindowTitle(handle, title);
     }
 }
