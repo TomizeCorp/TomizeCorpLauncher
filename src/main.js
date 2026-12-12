@@ -13,6 +13,7 @@ const DiscordRPC = require('discord-rpc');
 
 const configPath = path.join(__dirname, '..', 'config', 'launcher.json');
 const defaultInstance = path.join(app.getPath('appData'), '.epsilon');
+const returnFromGameFlag = '--return-from-game';
 let activeSession = null;
 let hubWindow = null;
 let tray = null;
@@ -786,9 +787,21 @@ async function trackMinecraftProcess(child, win, instancePath, version) {
   });
   child.once('exit', (code, signal) => {
     clearTimeout(hideTimer);
-    replaceDiscordActivity(null).catch(() => {});
-    stopMusicWatcher().finally(() => setGameState(win, 'idle')).catch(() => {});
-    if ((code !== 0 || signal) && !app.isQuitting && !win.isDestroyed()) {
+    const cleanup = Promise.allSettled([replaceDiscordActivity(null), stopMusicWatcher()]);
+    if (code === 0 && !signal) {
+      cleanup.then(() => {
+        if (app.isQuitting) return;
+        const args = process.argv.slice(1).filter(arg => arg !== returnFromGameFlag);
+        app.relaunch({ args: [...args, returnFromGameFlag] });
+        app.quit();
+      }).catch(error => {
+        setGameState(win, 'idle');
+        console.warn('Impossible de relancer TomizeCorpLauncher :', error.message);
+      });
+      return;
+    }
+    cleanup.then(() => setGameState(win, 'idle')).catch(() => {});
+    if (!app.isQuitting && !win.isDestroyed()) {
       win.show();
       win.focus();
       dialog.showMessageBox(win, {
@@ -844,7 +857,7 @@ function createWindow() {
   const win = protectWindow(new BrowserWindow({ width: 1180, height: 760, minWidth: 760, minHeight: 540, backgroundColor: '#000000', icon: path.join(__dirname, 'renderer', 'assets', 'tomizecorp-logo.png'), titleBarStyle:'hidden',titleBarOverlay:{color:'#000000',symbolColor:'#ffffff',height:36}, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, spellcheck:false } }));
   hubWindow = win; win.on('closed',()=>{if(hubWindow===win)hubWindow=null});
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  setDiscordMode('tomize').catch(()=>{});
+  if (!process.argv.includes(returnFromGameFlag)) setDiscordMode('tomize').catch(() => {});
 }
 function createEpsilonWindow() {
   const existing = BrowserWindow.getAllWindows().find(w => w.getTitle() === 'EPSILON — TomizeCorp');
